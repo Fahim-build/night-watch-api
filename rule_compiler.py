@@ -812,7 +812,13 @@ def _looks_like_list_element(tok: str) -> bool:
         "60+",
     ):
         return True
-    if any(low == et or low in (f"a {et}", f"an {et}") for et, _ in EVENT_TYPE_PHRASES):
+    if any(
+        low == et
+        or low in (f"a {et}", f"an {et}")
+        for et, _ in EVENT_TYPE_PHRASES
+    ):
+        return True
+    if any(seg_phrase in low for seg_phrase, _ in SEGMENT_MAP):
         return True
     return False
 
@@ -829,7 +835,7 @@ def _parse_typed_value(raw: str) -> Any:
     if m_num:
         return int(m_num.group(1))
 
-    m_str = re.fullmatch(r'(?:the\s+)?string\s+"(.*)"', s, flags=re.DOTALL)
+    m_str = re.fullmatch(r'(?:the\s+)?string\s+"(.*)"', s, flags=re.DOTALL | re.IGNORECASE)
     if m_str:
         return m_str.group(1)
 
@@ -951,8 +957,8 @@ def _resolve_feature_phrase(low: str) -> str | None:
     if re.search(r"\b(?:latest|most\s+recent)\b.*new\s+device\b", low):
         return "f.new_device"
 
-    if re.search(r"\bminutes\b", low) and re.search(
-        r"\b(?:ago|since|passed|from\s+the\s+latest)\b", low
+    if re.search(r"\bminutes\b", low) and not re.search(r"\b\d+\s+minutes?\b", low) and re.search(
+        r"\b(?:ago|since|passed|from\s+the\s+latest|to\s+this\s+event)\b", low
     ):
         if "beneficiary" in low:
             return "counterparty.mins_since_beneficiary_add"
@@ -983,9 +989,9 @@ def _resolve_feature_phrase(low: str) -> str | None:
         metric = "distinct_customer"
     elif re.search(r"\b(?:different|distinct|unique)\b.*\b(?:device|devices)\b", low):
         metric = "distinct_device"
-    elif re.search(r"\b(?:total|sum)\b", low):
+    elif re.search(r"\b(?:total|sum|combined)\b", low):
         metric = "sum_amount"
-    elif re.search(r"\b(?:largest|max|maximum|highest)\b", low):
+    elif re.search(r"\b(?:largest|max|maximum|highest|biggest)\b", low):
         metric = "max_amount"
 
     ev_types: set[str] = set()
@@ -1009,9 +1015,9 @@ def _resolve_feature_phrase(low: str) -> str | None:
     flt = "none"
     if "fail" in low or "success equals false" in low or "unsuccessful" in low:
         flt = "success_false"
-    elif "at least 10000" in low or "10000 or more" in low:
+    elif re.search(r"(?:at\s+least\s+10000|10000(?:\s+taka)?\s+or\s+more)", low):
         flt = "amount_gte_10000"
-    elif "at most 100" in low or "100 or less" in low or "small card" in low:
+    elif re.search(r"(?:at\s+most\s+100|no\s+more\s+than\s+100|100(?:\s+taka)?\s+or\s+less|small\s+card)", low):
         flt = "amount_lte_100"
     elif "never paid" in low or "first_seen" in low or "new payee" in low or "first seen" in low:
         flt = "first_seen_null"
@@ -1029,7 +1035,10 @@ def _resolve_feature_phrase(low: str) -> str | None:
         key = "customer"
 
     inc_current = bool(
-        re.search(r"\bincluding\s+(?:this|the\s+current)\b|\bcurrent\s+event\s+also\s+counts\b", low)
+        re.search(
+            r"\b(?:including\s+(?:this|the\s+current)|this\s+(?:one|event|transfer|cash-out|payment)\s+(?:also\s+counts|included)|current\s+event\s+also\s+counts|counting\s+this)\b",
+            low,
+        )
     )
 
     for fname, f_metric, f_evs, f_key, f_flt, f_win, f_inc in _FEATURE_SPECS:
@@ -1229,8 +1238,15 @@ def _compile_leaf(raw_leaf: str) -> dict[str, Any]:
         return {"fact": fact, "op": op, "value": num}
 
     # 6. Numeric boundary comparisons (at least X, X or more, more than X, etc.)
-    m_bnd = _BOUNDARY_RE.search(s)
-    if m_bnd:
+    bnd_matches = list(_BOUNDARY_RE.finditer(s))
+    if bnd_matches:
+        # Prefer a boundary match that is not an inner filter inside "whose amount is ..."
+        m_bnd = bnd_matches[-1]
+        for cand in bnd_matches:
+            prefix_ctx = s[: cand.start()].lower()
+            if not re.search(r"\bwhose\s+(?:event\.)?amount\s+is\s*$", prefix_ctx):
+                m_bnd = cand
+                break
         if m_bnd.group(1) is not None:
             prefix = m_bnd.group(1).lower()
             num = int(m_bnd.group(2))
@@ -1240,7 +1256,6 @@ def _compile_leaf(raw_leaf: str) -> dict[str, Any]:
             num = int(m_bnd.group(3))
             suffix = m_bnd.group(4).lower()
         op = _op_from_boundary(prefix, suffix)
-        # Remove the matched boundary substring so _resolve_fact_phrase sees the rest (including any window!)
         cleaned = (s[: m_bnd.start()] + " " + s[m_bnd.end() :]).strip()
         cleaned = re.sub(
             r"\b(?:is|was|are|were|taka|times?)\b",
@@ -1305,7 +1320,10 @@ def _compile_leaf(raw_leaf: str) -> dict[str, Any]:
             return {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True}
 
         fact = _resolve_fact_phrase(lhs)
-        if fact == "event.geo" and re.search(r"\bhome\s+(?:city|district|geo)\b", rhs_low):
+        if fact == "event.geo" and re.fullmatch(
+            r"(?:at\s+)?home(?:\s+(?:city|district|geo))?|(?:the\s+)?(?:customer'?s?|their)\s+(?:home|usual)\s+(?:city|district|geo)",
+            rhs_low,
+        ):
             return {"fact": "txn.geo_is_home", "op": "eq", "value": True}
 
         return {"fact": fact, "op": "eq", "value": _parse_typed_value(rhs)}

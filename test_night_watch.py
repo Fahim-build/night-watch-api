@@ -727,3 +727,140 @@ def test_rule_compiler_operators_precedence_and_unknown_facts() -> None:
     )
     assert r_unk.used_facts == set()
     assert eval_condition(r_unk.when, {}) is False
+
+    # 4. Inner filter vs outer boundary ("10000 Taka or more ... is 2 or more")
+    r_dev_big = compile_rule_text(
+        {
+            "id": "R-DEV-BIG",
+            "priority": 10,
+            "enabled": True,
+            "text": (
+                "If the number of earlier transfers or MFS cash-outs of the same device whose amount is 10000 Taka or more "
+                "in the 60 minutes before this event is 2 or more, "
+                "then decline it as an account takeover, and don't check any further rules."
+            ),
+        }
+    )
+    assert r_dev_big.when == {"fact": "f.dev_big_60m", "op": "gte", "value": 2}
+
+
+def test_empty_rules_disabled_rules_precedence_and_builtin_features() -> None:
+    async def _run() -> None:
+        async with _fresh_client() as client:
+            # Start with empty rules and default APPROVE
+            start = _session_start(
+                "S-EDGE",
+                [{"account_id": "A-1", "customer_id": "C-1", "balance": 5_000_000_000}],
+                [],
+                hold_cap=1,
+            )
+            assert (await client.post("/decide", json=start)).status_code == 200
+
+            # Extra unknown fields ignored; large >32-bit balance & amount work cleanly
+            t2 = {
+                "session_id": "S-EDGE",
+                "seq": 2,
+                "type": "TRANSFER",
+                "ts": "2026-12-10T22:10:00+06:00",
+                "received_at": "2026-12-10T22:10:05+06:00",
+                "extra_ignored": {"nested": [1, 2, 3]},
+                "customer": _base_customer("C-1", avg_out=30000),
+                "account_id": "A-1",
+                "amount": 1_000_000_000,
+                "rail": "NPSB",
+                "device_id": "D-1",
+                "geo": "Dhaka",
+                "counterparty": {
+                    "account_id": "X-1",
+                    "bank": "Bank",
+                    "name": "Alice",
+                    "first_seen": "2026-12-07",
+                },
+                "memo": "",
+            }
+            r2 = (await client.post("/decide", json=t2)).json()
+            assert r2["decision"] == "APPROVE"
+            assert r2["balance_after"] == 4_000_000_000
+            assert r2["facts"] == {}
+
+            # received_at earlier than ts -> 400 INVALID_FIELD without consuming seq 3
+            bad_recv = copy.deepcopy(t2)
+            bad_recv["seq"] = 3
+            bad_recv["received_at"] = "2026-12-10T22:09:59+06:00"
+            r_bad = await client.post("/decide", json=bad_recv)
+            assert r_bad.status_code == 400
+            assert r_bad.json() == {"error": "INVALID_FIELD"}
+
+            # seq 3: BENEFICIARY_ADD for X-2
+            b3 = {
+                "session_id": "S-EDGE",
+                "seq": 3,
+                "type": "BENEFICIARY_ADD",
+                "ts": "2026-12-10T22:12:00+06:00",
+                "received_at": "2026-12-10T22:12:01+06:00",
+                "customer": _base_customer("C-1", avg_out=30000),
+                "beneficiary": {"account_id": "X-2", "bank": "Bank", "name": "Bob"},
+            }
+            assert (await client.post("/decide", json=b3)).status_code == 200
+
+            # seq 4: RULES_UPDATE with disabled rule + multiple matching rules (HOLD then DECLINE+FREEZE)
+            upd = {
+                "session_id": "S-EDGE",
+                "seq": 4,
+                "type": "RULES_UPDATE",
+                "ts": "2026-12-10T22:15:00+06:00",
+                "received_at": "2026-12-10T22:15:00+06:00",
+                "rules": {
+                    "version": "R-MULTI",
+                    "default": {"decision": "APPROVE", "reason": "NONE"},
+                    "rules": [
+                        {
+                            "id": "R-DISABLED",
+                            "priority": 1,
+                            "enabled": False,
+                            "text": (
+                                "If the available balance is 0 Taka or more, "
+                                "then decline it as card testing, and don't check any further rules."
+                            ),
+                        },
+                        {
+                            "id": "R-HOLD-1",
+                            "priority": 10,
+                            "enabled": True,
+                            "text": (
+                                "If the number of days ago that the customer first paid this payee is 0 or more, "
+                                "then hold it for the analysts as mule activity, and keep checking the rest."
+                            ),
+                        },
+                        {
+                            "id": "R-DECLINE-2",
+                            "priority": 20,
+                            "enabled": True,
+                            "text": (
+                                "If both the percentage of the customer's average monthly outgoing amount is 100 or more "
+                                "and the customer's geo is home, "
+                                "then decline it as an account takeover, freeze the account, and keep checking the rest."
+                            ),
+                        },
+                    ],
+                },
+            }
+            assert (await client.post("/decide", json=upd)).status_code == 200
+
+            # seq 5: TRANSFER matching both R-HOLD-1 and R-DECLINE-2 (DECLINE+FREEZE wins; disabled rule's account.balance not echoed)
+            t5 = copy.deepcopy(t2)
+            t5["seq"] = 5
+            t5["ts"] = "2026-12-10T22:20:00+06:00"
+            t5["received_at"] = "2026-12-10T22:20:01+06:00"
+            t5["amount"] = 30000
+            r5 = (await client.post("/decide", json=t5)).json()
+            assert r5["decision"] == "DECLINE"
+            assert r5["matched_rules"] == ["R-HOLD-1", "R-DECLINE-2"]
+            assert r5["reason_codes"] == ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"]
+            assert r5["actions"] == [{"type": "FREEZE", "account_id": "A-1"}]
+            assert "account.balance" not in r5["facts"]
+            assert r5["facts"]["counterparty.first_seen_days"] == 3
+            assert r5["facts"]["txn.amount_pct_of_monthly_avg"] == 100
+            assert r5["facts"]["txn.geo_is_home"] is True
+
+    asyncio.run(_run())

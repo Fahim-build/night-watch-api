@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from rule_compiler import (
+    EVENT_FIELD_KEYWORDS,
     CompiledRuleset,
     RuleCompilationError,
     compile_ruleset,
@@ -212,7 +213,7 @@ def validate_event_envelope_and_fields(event: dict[str, Any]) -> datetime:
 
     ts_dt = _parse_ts(event["ts"])
     recv_dt = _parse_ts(event["received_at"])
-    if ts_dt is None or recv_dt is None:
+    if ts_dt is None or recv_dt is None or recv_dt < ts_dt:
         raise RequestValidationError(400, "INVALID_FIELD")
 
     etype = event["type"]
@@ -969,15 +970,15 @@ def _build_event_fact_lookup(
     event: dict[str, Any],
     graded_facts: dict[str, Any],
 ) -> dict[str, Any]:
-    """Combine graded facts with event.* paths for condition evaluation."""
+    """Combine graded facts with known Keyword Table event.* paths for evaluation."""
     lookup = dict(graded_facts)
-    # Populate event.* keys lazily via a dict-like wrapper or flattening
+
     def _flatten(prefix: str, obj: dict[str, Any]) -> None:
         for k, v in obj.items():
             full = f"{prefix}.{k}"
             if isinstance(v, dict):
                 _flatten(full, v)
-            elif not isinstance(v, list):
+            elif not isinstance(v, list) and full in EVENT_FIELD_KEYWORDS:
                 lookup[full] = v
 
     _flatten("event", event)
