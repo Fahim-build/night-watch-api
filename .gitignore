@@ -1,0 +1,11 @@
+# Problem PDFs and sample fixture data
+*.pdf
+Night_Watch_Night_0.json
+
+# Python caches and environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
